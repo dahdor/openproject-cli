@@ -58,7 +58,7 @@ func Do(method string, path string, query *Query, requestData *RequestData) (res
 	}
 
 	requestUrl := *host
-	requestUrl.Path += path
+	requestUrl.Path = resolvePath(path)
 	if query != nil {
 		requestUrl.RawQuery = query.String()
 	}
@@ -115,7 +115,7 @@ func Probe(path string) (statusCode int, header http.Header, body []byte, err er
 	}
 
 	requestUrl := *host
-	requestUrl.Path += path
+	requestUrl.Path = resolvePath(path)
 
 	request, err := http.NewRequest("GET", requestUrl.String(), nil)
 	if err != nil {
@@ -134,6 +134,17 @@ func Probe(path string) (statusCode int, header http.Header, body []byte, err er
 	}
 
 	return resp.StatusCode, resp.Header, responseBody, nil
+}
+
+// resolvePath returns the request path below the host. The CLI builds paths
+// like /api/v3/projects without the host's base path, while hrefs taken from
+// API responses already include it when the instance runs under a sub-path.
+func resolvePath(path string) string {
+	base := strings.TrimRight(host.Path, "/")
+	if base != "" && (path == base || strings.HasPrefix(path, base+"/")) {
+		return path
+	}
+	return base + path
 }
 
 func isSuccess(code int) bool {
