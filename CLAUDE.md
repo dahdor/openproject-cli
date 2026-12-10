@@ -1,5 +1,9 @@
 # OpenProject CLI — Developer Guide
 
+## Fork & PRs
+
+- This repository (`dahdor/openproject-cli`) is a GitHub fork of `opf/openproject-cli`. `gh pr create` defaults to the upstream parent repo unless you pass `-R dahdor/openproject-cli` or run `gh repo set-default dahdor/openproject-cli` once in your checkout.
+
 ## Build & Run
 
 ```bash

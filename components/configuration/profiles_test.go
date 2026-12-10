@@ -3,7 +3,9 @@ package configuration_test
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/opf/openproject-cli/components/configuration"
 )
@@ -399,5 +401,129 @@ func TestReadConfig_IniWithLeadingComment(t *testing.T) {
 	}
 	if token != "commenttoken" {
 		t.Errorf("token = %q, want %q", token, "commenttoken")
+	}
+}
+
+// ---------- OAuth profile read/write & backward compatibility ----------
+
+func TestWriteAndReadOAuthProfile(t *testing.T) {
+	setupTempConfig(t)
+
+	expires := time.Date(2026, 12, 10, 19, 30, 0, 0, time.UTC)
+	want := &configuration.Profile{
+		Name:         "work",
+		Host:         "https://devgitlab.inelectra.com/openproject",
+		Token:        "access-tok-1",
+		AuthType:     configuration.AuthTypeOAuth,
+		RefreshToken: "refresh-tok-1",
+		ClientID:     "client-123",
+		ExpiresAt:    expires,
+	}
+
+	if err := configuration.WriteProfile(want); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := configuration.ReadProfile("work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.IsOAuth() {
+		t.Fatalf("IsOAuth() = false, want true (AuthType=%q)", got.AuthType)
+	}
+	if got.Host != want.Host || got.Token != want.Token || got.RefreshToken != want.RefreshToken || got.ClientID != want.ClientID {
+		t.Errorf("ReadProfile = %+v, want %+v", got, want)
+	}
+	if !got.ExpiresAt.Equal(expires) {
+		t.Errorf("ExpiresAt = %v, want %v", got.ExpiresAt, expires)
+	}
+
+	// Backward-compatible ReadConfig still returns host and access token.
+	host, token, err := configuration.ReadConfig("work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if host != want.Host || token != want.Token {
+		t.Errorf("ReadConfig = (%q, %q), want (%q, %q)", host, token, want.Host, want.Token)
+	}
+
+	// Raw INI contains expected OAuth keys.
+	raw := readRawConfig(t)
+	for _, needle := range []string{
+		"auth_type = oauth",
+		"client_id = client-123",
+		"refresh_token = refresh-tok-1",
+		"expires_at = 2026-12-10T19:30:00Z",
+	} {
+		if !strings.Contains(raw, needle) {
+			t.Errorf("expected config to contain %q, got:\n%s", needle, raw)
+		}
+	}
+}
+
+func TestReadProfile_APIKeyBackwardCompatible(t *testing.T) {
+	setupTempConfig(t)
+
+	if err := configuration.WriteConfigForProfile("default", "https://example.com", "apikey-123"); err != nil {
+		t.Fatal(err)
+	}
+
+	p, err := configuration.ReadProfile("default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.IsOAuth() {
+		t.Errorf("expected API key profile not to be OAuth")
+	}
+	if p.Host != "https://example.com" || p.Token != "apikey-123" {
+		t.Errorf("got host=%q token=%q", p.Host, p.Token)
+	}
+}
+
+func TestWriteConfigForProfile_ClearsStaleOAuthKeys(t *testing.T) {
+	setupTempConfig(t)
+
+	if err := configuration.WriteProfile(&configuration.Profile{
+		Name:         "work",
+		Host:         "https://example.com/openproject",
+		Token:        "oauth-access",
+		AuthType:     configuration.AuthTypeOAuth,
+		RefreshToken: "oauth-refresh",
+		ClientID:     "cid",
+		ExpiresAt:    time.Now().UTC().Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Overwrite with an API key login.
+	if err := configuration.WriteConfigForProfile("work", "https://example.com/openproject", "apikey-new"); err != nil {
+		t.Fatal(err)
+	}
+
+	p, err := configuration.ReadProfile("work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.IsOAuth() {
+		t.Errorf("expected overwritten profile to be API key, got AuthType=%q", p.AuthType)
+	}
+	if p.RefreshToken != "" || p.ClientID != "" || !p.ExpiresAt.IsZero() {
+		t.Errorf("expected OAuth fields cleared, got %+v", p)
+	}
+	raw := readRawConfig(t)
+	for _, forbidden := range []string{"auth_type", "refresh_token", "client_id", "expires_at"} {
+		if strings.Contains(raw, forbidden) {
+			t.Errorf("stale key %q remained after API key overwrite:\n%s", forbidden, raw)
+		}
+	}
+}
+
+func TestReadProfile_InvalidExpiresAtErrors(t *testing.T) {
+	setupTempConfig(t)
+	writeRaw(t, "[work]\nhost = https://example.com\ntoken = tok\nauth_type = oauth\nexpires_at = not-a-timestamp\n")
+
+	_, err := configuration.ReadProfile("work")
+	if err == nil || !strings.Contains(err.Error(), "expires_at") {
+		t.Fatalf("expected invalid expires_at error, got: %v", err)
 	}
 }

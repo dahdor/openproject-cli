@@ -61,7 +61,7 @@ projects of your OpenProject instance.`,
 			return openerrors.ErrHandled
 		}
 
-		host, token, err := configuration.ReadConfig(profile)
+		prof, err := configuration.ReadProfile(profile)
 		if err != nil {
 			printer.Error(err)
 			return openerrors.ErrHandled
@@ -75,7 +75,7 @@ projects of your OpenProject instance.`,
 			))
 		}
 
-		if host == "" && explicit {
+		if prof.Host == "" && explicit {
 			printer.Error(openerrors.Custom(fmt.Sprintf(
 				"Profile %q not found. Run 'op login --profile %s' to create it.",
 				profile, profile,
@@ -83,12 +83,12 @@ projects of your OpenProject instance.`,
 			return openerrors.ErrHandled
 		}
 
-		parse, err := url.Parse(host)
+		parse, err := url.Parse(prof.Host)
 		if err != nil {
-			printer.ErrorText(fmt.Sprintf("invalid host URL %q: %s", host, err))
+			printer.ErrorText(fmt.Sprintf("invalid host URL %q: %s", prof.Host, err))
 			return openerrors.ErrHandled
 		}
-		requests.Init(parse, token, Verbose)
+		initRequestsForProfile(parse, prof)
 		routes.Init(parse)
 		return nil
 	},
@@ -137,6 +137,33 @@ func resolvedProfile(cmd *cobra.Command) (profile string, explicit bool) {
 		return env, true
 	}
 	return configuration.DefaultProfile, false
+}
+
+func initRequestsForProfile(hostURL *url.URL, prof *configuration.Profile) {
+	if prof != nil && prof.IsOAuth() {
+		saved := *prof
+		requests.InitOAuth(hostURL, requests.OAuthConfig{
+			AccessToken:  saved.Token,
+			RefreshToken: saved.RefreshToken,
+			ClientID:     saved.ClientID,
+			ExpiresAt:    saved.ExpiresAt,
+			OnRefresh: func(accessToken, refreshToken string, expiresAt time.Time) error {
+				updated := saved
+				updated.Token = accessToken
+				updated.RefreshToken = refreshToken
+				updated.ExpiresAt = expiresAt
+				saved = updated
+				return configuration.WriteProfile(&updated)
+			},
+		}, Verbose)
+		return
+	}
+
+	token := ""
+	if prof != nil {
+		token = prof.Token
+	}
+	requests.Init(hostURL, token, Verbose)
 }
 
 func Execute(version *configuration.Version) error {

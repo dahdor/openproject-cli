@@ -166,8 +166,7 @@ op work-package update 42 -
 
 #### Single instance (default)
 
-Run `op login` to authenticate. You will be prompted for the host URL, an API
-token, and a profile name (defaults to `default`):
+Run `op login` to authenticate. You will be prompted for the host URL, an API token, and a profile name (defaults to `default`):
 
 ```shell
 op login
@@ -175,6 +174,18 @@ op login
 # OpenProject host URL: https://community.openproject.org
 # OpenProject API Token: ...
 ```
+
+#### Browser login (OAuth2 + PKCE)
+
+To authenticate in your browser without creating or pasting an API token, pass `--oauth`:
+
+```shell
+op login --oauth --host https://community.openproject.org --client-id <CLIENT_ID>
+```
+
+The CLI opens your browser (and prints the URL as a fallback), listens on `http://127.0.0.1:8976/callback`, exchanges the authorization code with PKCE (S256), and refreshes access tokens automatically when they expire. You can also set `OP_CLI_OAUTH_CLIENT_ID` instead of passing `--client-id`, or override the callback with `--redirect-port` (`0` for an OS-assigned port) or `--redirect-uri`.
+
+Register the OAuth application in OpenProject under **Administration → Authentication → OAuth applications** with Redirect URI `http://127.0.0.1:8976/callback`, **Confidential** unchecked, and scope `api_v3`.
 
 #### Multiple instances
 

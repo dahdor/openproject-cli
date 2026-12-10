@@ -13,6 +13,9 @@ import (
 )
 
 func TestWriteConfigForProfile_FileModeIs0600(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix permission bits are not meaningful on Windows")
+	}
 	setupTempConfig(t)
 
 	if err := configuration.WriteConfigForProfile("default", "https://example.com", "secret-token"); err != nil {

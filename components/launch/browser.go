@@ -1,25 +1,24 @@
 package launch
 
 import (
+	"fmt"
 	"net/url"
 	"os/exec"
 	"runtime"
-
-	"github.com/opf/openproject-cli/components/printer"
 )
 
-func Browser(url *url.URL) error {
+func Browser(u *url.URL) error {
 	var command *exec.Cmd
 
 	switch runtime.GOOS {
 	case "windows":
-		command = exec.Command("cmd", "/c", "start", url.String())
+		command = exec.Command("rundll32", "url.dll,FileProtocolHandler", u.String())
 	case "darwin":
-		command = exec.Command("open", url.String())
+		command = exec.Command("open", u.String())
 	case "linux":
-		command = exec.Command("xdg-open", url.String())
+		command = exec.Command("xdg-open", u.String())
 	default:
-		printer.ErrorText("operating system not supported")
+		return fmt.Errorf("operating system %q not supported", runtime.GOOS)
 	}
 
 	return command.Start()
