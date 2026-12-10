@@ -10,7 +10,6 @@ import (
 	"github.com/opf/openproject-cli/components/configuration"
 	openerrors "github.com/opf/openproject-cli/components/errors"
 	"github.com/opf/openproject-cli/components/printer"
-	"github.com/opf/openproject-cli/components/requests"
 	"github.com/opf/openproject-cli/components/resources/users"
 	"github.com/opf/openproject-cli/components/routes"
 )
@@ -81,28 +80,28 @@ func whoamiSingle(profile string) error {
 func whoamiEntry(profile string) (printer.WhoamiEntry, error) {
 	var entry printer.WhoamiEntry
 
-	host, token, err := configuration.ReadConfig(profile)
+	prof, err := configuration.ReadProfile(profile)
 	if err != nil {
 		printer.Error(err)
 		return entry, openerrors.ErrHandled
 	}
 
-	if host == "" {
+	if prof.Host == "" {
 		printer.ErrorText("Profile \"" + profile + "\" is not configured. Run `op login --profile " + profile + "` to authenticate.")
 		return entry, openerrors.ErrHandled
 	}
 
-	parse, err := url.Parse(host)
+	parse, err := url.Parse(prof.Host)
 	if err != nil {
 		printer.Error(err)
 		return entry, openerrors.ErrHandled
 	}
-	requests.Init(parse, token, Verbose)
+	initRequestsForProfile(parse, prof)
 	routes.Init(parse)
 
 	user, err := users.Me()
 	if err != nil {
-		printer.Info("Server: " + host)
+		printer.Info("Server: " + prof.Host)
 		var responseErr *openerrors.ResponseError
 		if stderrors.As(err, &responseErr) && responseErr.Status() == http.StatusUnauthorized {
 			printer.ErrorText("Invalid or expired token. Run `op login --profile " + profile + "` to re-authenticate.")
@@ -112,5 +111,5 @@ func whoamiEntry(profile string) (printer.WhoamiEntry, error) {
 		return entry, openerrors.ErrHandled
 	}
 
-	return printer.WhoamiEntry{Profile: profile, Host: host, User: user}, nil
+	return printer.WhoamiEntry{Profile: profile, Host: prof.Host, User: user}, nil
 }

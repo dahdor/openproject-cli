@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/opf/openproject-cli/components/common"
 	"github.com/opf/openproject-cli/components/errors"
@@ -16,15 +17,28 @@ import (
 )
 
 const (
-	EnvProfile     = "OP_CLI_PROFILE"
-	DefaultProfile = "default"
+	EnvProfile       = "OP_CLI_PROFILE"
+	EnvOAuthClientID = "OP_CLI_OAUTH_CLIENT_ID"
+	DefaultProfile   = "default"
+
+	AuthTypeAPIKey = "apikey"
+	AuthTypeOAuth  = "oauth"
 )
 
 // Profile holds credentials for a named OpenProject instance.
 type Profile struct {
-	Name  string
-	Host  string
-	Token string
+	Name         string
+	Host         string
+	Token        string
+	AuthType     string
+	RefreshToken string
+	ClientID     string
+	ExpiresAt    time.Time
+}
+
+// IsOAuth reports whether the profile authenticates with an OAuth2 Bearer token.
+func (p *Profile) IsOAuth() bool {
+	return p != nil && p.AuthType == AuthTypeOAuth
 }
 
 var invalidChars = regexp.MustCompile(`[^a-zA-Z0-9_]`)
@@ -61,27 +75,47 @@ func ValidateProfileName(name string) error {
 // ReadConfig returns the host and token for profile. Environment credentials
 // take precedence and do not require the config directory to be accessible.
 func ReadConfig(profile string) (host, token string, err error) {
+	p, err := ReadProfile(profile)
+	if err != nil {
+		return "", "", err
+	}
+	return p.Host, p.Token, nil
+}
+
+// ReadProfile returns the full credentials for profile. Environment credentials
+// (OP_CLI_HOST / OP_CLI_TOKEN) take precedence and do not require the config
+// directory to be accessible.
+func ReadProfile(profile string) (*Profile, error) {
 	if ok, h, t := readEnvironment(); ok {
 		if err := validateHost(h); err != nil {
-			return "", "", errors.Custom(fmt.Sprintf(
+			return nil, errors.Custom(fmt.Sprintf(
 				"environment variable OP_CLI_HOST has an invalid host %q: %v",
 				h, err,
 			))
 		}
-		return h, t, nil
+		return &Profile{Name: profile, Host: h, Token: t}, nil
 	}
-	if err = ensureConfigDir(); err != nil {
-		return "", "", err
+	if err := ensureConfigDir(); err != nil {
+		return nil, err
 	}
-	return readConfigForProfile(profile)
+	return readConfigProfile(profile)
 }
 
-// WriteConfigForProfile writes or updates profile in the config file.
+// WriteConfigForProfile writes or updates an API-key profile in the config file.
 func WriteConfigForProfile(profile, host, token string) error {
+	return WriteProfile(&Profile{
+		Name:  profile,
+		Host:  host,
+		Token: token,
+	})
+}
+
+// WriteProfile writes or updates profile (API key or OAuth) in the config file.
+func WriteProfile(p *Profile) error {
 	if err := ensureConfigDir(); err != nil {
 		return err
 	}
-	return writeProfile(profile, host, token)
+	return writeProfile(p)
 }
 
 // DeleteProfile removes profile from the config file, including any
@@ -194,6 +228,14 @@ func (f *iniFile) set(section, key, val string) {
 		idx = len(f.sections) - 1
 	}
 	f.sections[idx].kv[key] = val
+}
+
+func (f *iniFile) deleteKey(section, key string) {
+	idx, ok := f.index[section]
+	if !ok {
+		return
+	}
+	delete(f.sections[idx].kv, key)
 }
 
 // delete removes every section named section (duplicate sections can exist in
@@ -365,29 +407,54 @@ func readOrMigrateFile() (*iniFile, error) {
 	return f, nil
 }
 
-func readConfigForProfile(profile string) (host, token string, err error) {
+func readConfigProfile(profile string) (*Profile, error) {
 	f, err := readOrMigrateFile()
 	if err != nil {
-		return "", "", err
+		return nil, err
 	}
-	host, _ = f.get(profile, "host")
-	token, _ = f.get(profile, "token")
+	host, _ := f.get(profile, "host")
+	token, _ := f.get(profile, "token")
 	// An absent profile is a normal "not logged in" state. But a section that
 	// exists yet is missing host or token is corrupt (e.g. a malformed line was
 	// dropped during parsing) and must be reported rather than handed back as
 	// empty credentials.
 	if f.hasSection(profile) && (host == "" || token == "") {
-		return "", "", invalidConfigError()
+		return nil, invalidConfigError()
 	}
 	if host != "" {
 		if err := validateHost(host); err != nil {
-			return "", "", errors.Custom(fmt.Sprintf(
+			return nil, errors.Custom(fmt.Sprintf(
 				"profile %q has an invalid host %q: %v",
 				profile, host, err,
 			))
 		}
 	}
-	return host, token, nil
+
+	p := &Profile{
+		Name:  profile,
+		Host:  host,
+		Token: token,
+	}
+	if authType, ok := f.get(profile, "auth_type"); ok {
+		p.AuthType = authType
+	}
+	if refreshToken, ok := f.get(profile, "refresh_token"); ok {
+		p.RefreshToken = refreshToken
+	}
+	if clientID, ok := f.get(profile, "client_id"); ok {
+		p.ClientID = clientID
+	}
+	if rawExpires, ok := f.get(profile, "expires_at"); ok && rawExpires != "" {
+		parsed, err := time.Parse(time.RFC3339, rawExpires)
+		if err != nil {
+			return nil, errors.Custom(fmt.Sprintf(
+				"profile %q has an invalid expires_at %q: %v",
+				profile, rawExpires, err,
+			))
+		}
+		p.ExpiresAt = parsed
+	}
+	return p, nil
 }
 
 func readAllProfiles() ([]*Profile, error) {
@@ -397,23 +464,57 @@ func readAllProfiles() ([]*Profile, error) {
 	}
 	profiles := make([]*Profile, 0, len(f.sections))
 	for _, s := range f.sections {
-		profiles = append(profiles, &Profile{
-			Name:  s.name,
-			Host:  s.kv["host"],
-			Token: s.kv["token"],
-		})
+		p := &Profile{
+			Name:         s.name,
+			Host:         s.kv["host"],
+			Token:        s.kv["token"],
+			AuthType:     s.kv["auth_type"],
+			RefreshToken: s.kv["refresh_token"],
+			ClientID:     s.kv["client_id"],
+		}
+		if rawExpires := s.kv["expires_at"]; rawExpires != "" {
+			if parsed, err := time.Parse(time.RFC3339, rawExpires); err == nil {
+				p.ExpiresAt = parsed
+			}
+		}
+		profiles = append(profiles, p)
 	}
 	return profiles, nil
 }
 
-func writeProfile(profile, host, token string) error {
+func writeProfile(p *Profile) error {
 	f, err := readOrMigrateFile()
 	if err != nil {
 		return err
 	}
-	f.set(profile, "host", host)
-	f.set(profile, "token", token)
+	f.set(p.Name, "host", p.Host)
+	f.set(p.Name, "token", p.Token)
+
+	if p.IsOAuth() {
+		f.set(p.Name, "auth_type", AuthTypeOAuth)
+		setOrDelete(f, p.Name, "refresh_token", p.RefreshToken)
+		setOrDelete(f, p.Name, "client_id", p.ClientID)
+		if !p.ExpiresAt.IsZero() {
+			f.set(p.Name, "expires_at", p.ExpiresAt.UTC().Format(time.RFC3339))
+		} else {
+			f.deleteKey(p.Name, "expires_at")
+		}
+	} else {
+		f.deleteKey(p.Name, "auth_type")
+		f.deleteKey(p.Name, "refresh_token")
+		f.deleteKey(p.Name, "client_id")
+		f.deleteKey(p.Name, "expires_at")
+	}
+
 	return writeConfigFile(f.marshal())
+}
+
+func setOrDelete(f *iniFile, section, key, val string) {
+	if val != "" {
+		f.set(section, key, val)
+	} else {
+		f.deleteKey(section, key)
+	}
 }
 
 func profileNotFoundError(profile string) error {

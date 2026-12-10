@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -13,6 +14,8 @@ import (
 	"github.com/opf/openproject-cli/components/common"
 	"github.com/opf/openproject-cli/components/configuration"
 	openerrors "github.com/opf/openproject-cli/components/errors"
+	"github.com/opf/openproject-cli/components/launch"
+	"github.com/opf/openproject-cli/components/oauth"
 	"github.com/opf/openproject-cli/components/parser"
 	"github.com/opf/openproject-cli/components/paths"
 	"github.com/opf/openproject-cli/components/printer"
@@ -21,14 +24,58 @@ import (
 	"github.com/opf/openproject-cli/dtos"
 )
 
+var (
+	loginOAuth        bool
+	loginHost         string
+	loginClientID     string
+	loginRedirectPort int
+	loginRedirectURI  string
+
+	openBrowserFunc = launch.Browser
+)
+
 var loginCmd = &cobra.Command{
 	Use:   "login",
 	Short: "Authenticates the user against an OpenProject instance",
 	Long: `Enables the login flow, which enables the user to use
-this tool for a specific OpenProject instance. The login
-needs the host URL of the OpenProject instance and a
-generated API token.`,
+this tool for a specific OpenProject instance. By default,
+login prompts for the host URL and an API token. Pass --oauth
+to authenticate in the browser using OAuth2 Authorization Code
+with PKCE.`,
 	RunE: login,
+}
+
+func init() {
+	loginCmd.Flags().BoolVar(
+		&loginOAuth,
+		"oauth",
+		false,
+		"Authenticate in the browser using OAuth2 Authorization Code + PKCE",
+	)
+	loginCmd.Flags().StringVar(
+		&loginHost,
+		"host",
+		"",
+		"OpenProject host URL (skips interactive host prompt)",
+	)
+	loginCmd.Flags().StringVar(
+		&loginClientID,
+		"client-id",
+		"",
+		"OAuth application client ID (falls back to OP_CLI_OAUTH_CLIENT_ID)",
+	)
+	loginCmd.Flags().IntVar(
+		&loginRedirectPort,
+		"redirect-port",
+		oauth.DefaultRedirectPort,
+		"Loopback callback port for OAuth login (0 for an OS-assigned port)",
+	)
+	loginCmd.Flags().StringVar(
+		&loginRedirectURI,
+		"redirect-uri",
+		"",
+		"Exact loopback OAuth redirect URI (overrides --redirect-port)",
+	)
 }
 
 const (
@@ -45,31 +92,16 @@ func login(cmd *cobra.Command, _ []string) error {
 		return openerrors.ErrHandled
 	}
 
-	var hostUrl *url.URL
-	var token string
-
-	for {
-		printer.Debug(Verbose, "Parsing host URL ...")
-		printer.Input("OpenProject host URL: ")
-
-		ok, msg, host := parseHostUrl()
-		if !ok {
-			printer.ErrorText(msg)
-			continue
-		}
-
-		printer.Debug(Verbose, "Initializing requests client ...")
-		requests.Init(host, "", Verbose)
-		ok = checkOpenProjectApi()
-		if !ok {
-			printer.ErrorText(noOpInstanceError)
-			continue
-		}
-
-		hostUrl = host
-		break
+	hostUrl, err := resolveLoginHost()
+	if err != nil {
+		return err
 	}
 
+	if loginOAuth {
+		return loginWithOAuth(cmd.Context(), profile, hostUrl)
+	}
+
+	var token string
 	for {
 		printer.Input(fmt.Sprintf("OpenProject API Token (Visit %s/my/access_tokens to generate one): ", hostUrl))
 		ok, t := requestApiToken()
@@ -95,7 +127,137 @@ func login(cmd *cobra.Command, _ []string) error {
 		break
 	}
 
-	return storeLoginData(profile, hostUrl, token)
+	return storeLoginData(profile, &configuration.Profile{
+		Name:  profile,
+		Host:  hostUrl.String(),
+		Token: token,
+	})
+}
+
+func resolveLoginHost() (*url.URL, error) {
+	if loginHost != "" {
+		ok, msg, host := parseHostUrlString(loginHost)
+		if !ok {
+			printer.ErrorText(msg)
+			return nil, openerrors.ErrHandled
+		}
+		printer.Debug(Verbose, "Initializing requests client ...")
+		requests.Init(host, "", Verbose)
+		if !checkOpenProjectApi() {
+			printer.ErrorText(noOpInstanceError)
+			return nil, openerrors.ErrHandled
+		}
+		return host, nil
+	}
+
+	for {
+		printer.Debug(Verbose, "Parsing host URL ...")
+		printer.Input("OpenProject host URL: ")
+
+		ok, msg, host := parseHostUrl()
+		if !ok {
+			printer.ErrorText(msg)
+			continue
+		}
+
+		printer.Debug(Verbose, "Initializing requests client ...")
+		requests.Init(host, "", Verbose)
+		if !checkOpenProjectApi() {
+			printer.ErrorText(noOpInstanceError)
+			continue
+		}
+
+		return host, nil
+	}
+}
+
+func loginWithOAuth(ctx context.Context, profile string, hostUrl *url.URL) error {
+	clientID, err := resolveOAuthClientID()
+	if err != nil {
+		printer.Error(err)
+		return openerrors.ErrHandled
+	}
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	tok, err := oauth.Login(ctx, oauth.LoginOptions{
+		Host:         hostUrl,
+		ClientID:     clientID,
+		RedirectPort: loginRedirectPort,
+		RedirectURI:  loginRedirectURI,
+		Scope:        oauth.DefaultScope,
+		Timeout:      oauth.DefaultCallbackTimeout,
+		OnAuthorizeURL: func(authURL string) {
+			printer.Info("Opening browser to authenticate. If it does not open automatically, visit:\n" + authURL)
+		},
+		OpenBrowser: func(authURL *url.URL) error {
+			if openBrowserFunc == nil {
+				return nil
+			}
+			if err := openBrowserFunc(authURL); err != nil {
+				printer.Warning(fmt.Sprintf("could not open browser automatically: %v", err))
+				return err
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		printer.Error(err)
+		return openerrors.ErrHandled
+	}
+
+	requests.InitOAuth(hostUrl, requests.OAuthConfig{
+		AccessToken:  tok.AccessToken,
+		RefreshToken: tok.RefreshToken,
+		ClientID:     clientID,
+		ExpiresAt:    tok.ExpiresAt,
+	}, Verbose)
+
+	user, err := users.Me()
+	if err != nil {
+		printer.Error(err)
+		return openerrors.ErrHandled
+	}
+	if user.Name == "Anonymous" {
+		printer.ErrorText("no authenticate given")
+		return openerrors.ErrHandled
+	}
+
+	return storeLoginData(profile, &configuration.Profile{
+		Name:         profile,
+		Host:         hostUrl.String(),
+		Token:        tok.AccessToken,
+		AuthType:     configuration.AuthTypeOAuth,
+		RefreshToken: tok.RefreshToken,
+		ClientID:     clientID,
+		ExpiresAt:    tok.ExpiresAt,
+	})
+}
+
+func resolveOAuthClientID() (string, error) {
+	if id := strings.TrimSpace(loginClientID); id != "" {
+		return id, nil
+	}
+	if id := strings.TrimSpace(os.Getenv(configuration.EnvOAuthClientID)); id != "" {
+		return id, nil
+	}
+
+	reader := bufio.NewReader(os.Stdin)
+	for {
+		printer.Input("OAuth Client ID: ")
+		input, err := reader.ReadString('\n')
+		if err != nil {
+			return "", err
+		}
+		id := strings.TrimSpace(common.SanitizeLineBreaks(input))
+		if id == "" {
+			printer.ErrorText("OAuth Client ID cannot be empty.")
+			continue
+		}
+		return id, nil
+	}
 }
 
 // resolveLoginProfile determines the profile name for the login command.
@@ -164,10 +326,14 @@ func parseHostUrl() (ok bool, errMessage string, host *url.URL) {
 		return false, urlInputError, nil
 	}
 
+	return parseHostUrlString(input)
+}
+
+func parseHostUrlString(input string) (ok bool, errMessage string, host *url.URL) {
 	printer.Debug(Verbose, fmt.Sprintf("Parsed input %q.", input))
 	printer.Debug(Verbose, "Sanitizing input ...")
 
-	input = common.SanitizeLineBreaks(input)
+	input = strings.TrimSpace(common.SanitizeLineBreaks(input))
 	input = strings.TrimSuffix(input, "/")
 
 	printer.Debug(Verbose, fmt.Sprintf("Sanitized input '%s'.", input))
@@ -240,7 +406,7 @@ func confirmOverwrite(profile string) (bool, error) {
 	return answer == "y" || answer == "yes", nil
 }
 
-func storeLoginData(profile string, host *url.URL, token string) error {
+func storeLoginData(profile string, prof *configuration.Profile) error {
 	profiles, err := configuration.AllProfiles()
 	if err != nil {
 		printer.Error(err)
@@ -262,7 +428,7 @@ func storeLoginData(profile string, host *url.URL, token string) error {
 		}
 	}
 
-	if err := configuration.WriteConfigForProfile(profile, host.String(), token); err != nil {
+	if err := configuration.WriteProfile(prof); err != nil {
 		printer.Error(err)
 		return openerrors.ErrHandled
 	}

@@ -1,20 +1,41 @@
 package requests
 
 import (
+	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/opf/openproject-cli/components/errors"
+	"github.com/opf/openproject-cli/components/oauth"
 	"github.com/opf/openproject-cli/components/printer"
 )
 
-var client *http.Client
-var host *url.URL
-var token string
-var verbose bool
+const refreshLeeway = 60 * time.Second
+
+// OAuthConfig configures Bearer authentication and automatic token refresh.
+type OAuthConfig struct {
+	AccessToken  string
+	RefreshToken string
+	ClientID     string
+	ExpiresAt    time.Time
+	OnRefresh    func(accessToken, refreshToken string, expiresAt time.Time) error
+}
+
+var (
+	authMu   sync.Mutex
+	client   *http.Client
+	host     *url.URL
+	token    string
+	isOAuth  bool
+	oauthCfg OAuthConfig
+	verbose  bool
+)
 
 type RequestData struct {
 	ContentType string
@@ -22,9 +43,26 @@ type RequestData struct {
 }
 
 func Init(hostUrl *url.URL, tokenValue string, verboseFlag bool) {
+	authMu.Lock()
+	defer authMu.Unlock()
+
 	client = &http.Client{}
 	host = hostUrl
 	token = tokenValue
+	isOAuth = false
+	oauthCfg = OAuthConfig{}
+	verbose = verboseFlag
+}
+
+func InitOAuth(hostUrl *url.URL, cfg OAuthConfig, verboseFlag bool) {
+	authMu.Lock()
+	defer authMu.Unlock()
+
+	client = &http.Client{}
+	host = hostUrl
+	token = cfg.AccessToken
+	isOAuth = true
+	oauthCfg = cfg
 	verbose = verboseFlag
 }
 
@@ -57,54 +95,153 @@ func Do(method string, path string, query *Query, requestData *RequestData) (res
 		return nil, errors.Custom("Cannot execute requests without initializing request client first. Run `op login`")
 	}
 
+	refreshed := false
+	if shouldRefreshProactively() {
+		refreshed = true
+		if err := refreshAccessToken(); err != nil {
+			if isTokenExpired() {
+				return nil, errors.Custom(fmt.Sprintf("failed to refresh OAuth token: %v", err))
+			}
+			printer.Debug(verbose, fmt.Sprintf("Proactive OAuth refresh failed, proceeding with current token: %v", err))
+		}
+	}
+
 	requestUrl := *host
 	requestUrl.Path = resolvePath(path)
 	if query != nil {
 		requestUrl.RawQuery = query.String()
 	}
 
+	var contentType string
 	var body io.Reader
+	var bufferedBody []byte
 	if requestData != nil {
-		body = requestData.Body
+		contentType = requestData.ContentType
+		if requestData.Body != nil {
+			if canRefresh() && !refreshed {
+				bufferedBody, err = io.ReadAll(requestData.Body)
+				if err != nil {
+					return nil, err
+				}
+				body = bytes.NewReader(bufferedBody)
+			} else {
+				body = requestData.Body
+			}
+		}
 	}
 
-	request, err := http.NewRequest(
-		strings.ToUpper(method),
-		requestUrl.String(),
-		body,
-	)
+	statusCode, response, err := executeRequest(method, requestUrl.String(), contentType, body)
 	if err != nil {
 		return nil, err
 	}
 
-	if requestData != nil {
-		request.Header.Add("Content-Type", requestData.ContentType)
+	if statusCode == http.StatusUnauthorized && canRefresh() && !refreshed {
+		if refreshErr := refreshAccessToken(); refreshErr == nil {
+			var retryBody io.Reader
+			if bufferedBody != nil {
+				retryBody = bytes.NewReader(bufferedBody)
+			}
+			statusCode, response, err = executeRequest(method, requestUrl.String(), contentType, retryBody)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			printer.Debug(verbose, fmt.Sprintf("OAuth token refresh after 401 failed: %v", refreshErr))
+		}
 	}
 
-	if len(token) > 0 {
-		request.SetBasicAuth("apikey", token)
+	if !isSuccess(statusCode) {
+		return nil, errors.NewResponseError(statusCode, response)
+	}
+
+	return response, nil
+}
+
+func executeRequest(method, rawURL, contentType string, body io.Reader) (int, []byte, error) {
+	request, err := http.NewRequest(strings.ToUpper(method), rawURL, body)
+	if err != nil {
+		return 0, nil, err
+	}
+
+	if contentType != "" {
+		request.Header.Add("Content-Type", contentType)
+	}
+
+	authMu.Lock()
+	currentToken := token
+	useOAuth := isOAuth
+	authMu.Unlock()
+
+	if len(currentToken) > 0 {
+		if useOAuth {
+			request.Header.Set("Authorization", "Bearer "+currentToken)
+		} else {
+			request.SetBasicAuth("apikey", currentToken)
+		}
 	}
 
 	printer.Debug(verbose, fmt.Sprintf("Running HTTP request %s %s", request.Method, request.URL))
 
 	resp, err := client.Do(request)
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 
 	defer func() { _ = resp.Body.Close() }()
 	response, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 
 	printer.Debug(verbose, fmt.Sprintf("Received response:\n%s", response))
+	return resp.StatusCode, response, nil
+}
 
-	if !isSuccess(resp.StatusCode) {
-		return nil, errors.NewResponseError(resp.StatusCode, response)
+func canRefresh() bool {
+	authMu.Lock()
+	defer authMu.Unlock()
+	return isOAuth && oauthCfg.RefreshToken != ""
+}
+
+func shouldRefreshProactively() bool {
+	authMu.Lock()
+	defer authMu.Unlock()
+	return isOAuth && oauthCfg.RefreshToken != "" && !oauthCfg.ExpiresAt.IsZero() && time.Until(oauthCfg.ExpiresAt) <= refreshLeeway
+}
+
+func isTokenExpired() bool {
+	authMu.Lock()
+	defer authMu.Unlock()
+	return !oauthCfg.ExpiresAt.IsZero() && !time.Now().Before(oauthCfg.ExpiresAt)
+}
+
+func refreshAccessToken() error {
+	authMu.Lock()
+	defer authMu.Unlock()
+
+	if !isOAuth || oauthCfg.RefreshToken == "" {
+		return nil
 	}
 
-	return response, nil
+	printer.Debug(verbose, "Refreshing OAuth access token ...")
+	tok, err := oauth.RefreshToken(context.Background(), client, host, oauthCfg.ClientID, oauthCfg.RefreshToken)
+	if err != nil {
+		return err
+	}
+
+	token = tok.AccessToken
+	oauthCfg.AccessToken = tok.AccessToken
+	if tok.RefreshToken != "" {
+		oauthCfg.RefreshToken = tok.RefreshToken
+	}
+	oauthCfg.ExpiresAt = tok.ExpiresAt
+
+	if oauthCfg.OnRefresh != nil {
+		if err := oauthCfg.OnRefresh(oauthCfg.AccessToken, oauthCfg.RefreshToken, oauthCfg.ExpiresAt); err != nil {
+			printer.Warning(fmt.Sprintf("could not persist refreshed OAuth token: %s", err))
+		}
+	}
+	return nil
 }
 
 // Probe performs a GET request and returns the raw response without treating
